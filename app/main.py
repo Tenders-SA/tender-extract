@@ -215,6 +215,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Additive v2 layout extraction endpoint (see app/v2/).
+from .v2.router import router as v2_router  # noqa: E402
+
+app.include_router(v2_router)
+
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 async def health_check() -> HealthResponse:
