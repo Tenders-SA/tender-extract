@@ -10,7 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.main import _is_allowed_url
+import app.main as main_module
+
+from app.main import _is_allowed_url, _safe_url_context
 
 
 # =========================================================================
@@ -45,8 +47,20 @@ def test_allows_r2_subdomain_urls():
     assert _is_allowed_url("https://cdn.docs.tenders-sa.org/bidpacks/archive.xlsx")
 
 
-def test_allows_localhost_for_development():
-    """Localhost is allowed for development/testing."""
+def test_rejects_localhost_by_default():
+    """Loopback hosts stay blocked unless explicitly configured."""
+    assert not _is_allowed_url("http://localhost:8000/test/document.docx")
+    assert not _is_allowed_url("http://127.0.0.1:8000/test/document.xlsx")
+    assert not _is_allowed_url("http://0.0.0.0:8080/test/document.pdf")
+
+
+def test_allows_localhost_only_when_explicitly_allowlisted(monkeypatch):
+    """Development can opt in through the existing host allowlist."""
+    monkeypatch.setattr(
+        main_module,
+        "ALLOWED_URL_HOSTS",
+        main_module.CORE_ALLOWED_HOSTS | {"localhost", "127.0.0.1", "0.0.0.0"},
+    )
     assert _is_allowed_url("http://localhost:8000/test/document.docx")
     assert _is_allowed_url("http://127.0.0.1:8000/test/document.xlsx")
     assert _is_allowed_url("http://0.0.0.0:8080/test/document.pdf")
@@ -133,8 +147,7 @@ def test_url_with_fragment():
 
 
 def test_url_with_port():
-    """Trusted hosts with non-standard ports are allowed (dev mode)."""
-    assert _is_allowed_url("http://localhost:3000/api/tender.pdf")
+    """Trusted hosts with non-standard ports remain allowed."""
     assert _is_allowed_url("https://docs.tenders-sa.org:8443/tender.pdf")
 
 
@@ -148,3 +161,14 @@ def test_trailing_dot_in_hostname():
     """Trailing dot in hostname is handled correctly."""
     # URLs ending in a dot won't match our allowlist — that's fine
     assert not _is_allowed_url("https://docs.tenders-sa.org./tender.pdf")
+
+
+def test_safe_url_context_removes_credentials_queries_and_fragments():
+    context = _safe_url_context(
+        "https://user:secret@docs.tenders-sa.org/docs/file.pdf?token=signed#page=2"
+    )
+    assert context == {
+        "scheme": "https",
+        "host": "docs.tenders-sa.org",
+        "path": "/docs/file.pdf",
+    }
