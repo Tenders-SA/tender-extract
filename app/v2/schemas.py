@@ -5,9 +5,9 @@ Additive models for ``POST /v2/extract-layout``. The v1 models in
 """
 
 import os
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def _positive_int_upper(env_name: str, default: int) -> int:
@@ -18,29 +18,64 @@ def _positive_int_upper(env_name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+# The application deadline must remain below the Gunicorn supervisor timeout.
+GUNICORN_TIMEOUT_SECONDS: int = _positive_int_upper("GUNICORN_TIMEOUT", 120)
+SUPERVISOR_MARGIN_MS: int = 10000
+MAX_APPLICATION_TIMEOUT_MS: int = max(
+    1000,
+    (GUNICORN_TIMEOUT_SECONDS * 1000) - SUPERVISOR_MARGIN_MS,
+)
+
 # Defaults (safe service defaults, not echoes of the request)
 DEFAULT_MAX_PAGES: int = 200
 DEFAULT_MAX_CHARACTERS: int = 500000
-DEFAULT_TIMEOUT_MS: int = 300000
+DEFAULT_TIMEOUT_MS: int = min(
+    _positive_int_upper("ANALYSIS_LAYOUT_TIMEOUT_MS", 90000),
+    MAX_APPLICATION_TIMEOUT_MS,
+)
 
 # Configured upper bounds (environment-overridable)
 UPPER_MAX_PAGES: int = _positive_int_upper("V2_MAX_PAGES_LIMIT", 500)
 UPPER_MAX_CHARACTERS: int = _positive_int_upper("V2_MAX_CHARACTERS_LIMIT", 2000000)
-UPPER_TIMEOUT_MS: int = _positive_int_upper("V2_TIMEOUT_MS_LIMIT", 600000)
+UPPER_TIMEOUT_MS: int = min(
+    _positive_int_upper("V2_TIMEOUT_MS_LIMIT", MAX_APPLICATION_TIMEOUT_MS),
+    MAX_APPLICATION_TIMEOUT_MS,
+)
 
 # Stable extraction profile. Change this string whenever extraction behavior
 # changes in a cache-invalidating way.
-EXTRACTION_PROFILE: str = "v2-layout-pymupdf"
-SCHEMA_VERSION: int = 2
+EXTRACTION_PROFILE: str = "v1-pymupdf-layout"
+SCHEMA_VERSION: int = 1
 
 # Separator used for deterministic concatenation before hashing.
 TEXT_SEPARATOR: str = "\n\n"
 
 
-class V2ExtractRequest(BaseModel):
+def _to_camel(value: str) -> str:
+    first, *rest = value.split("_")
+    return first + "".join(part.capitalize() for part in rest)
+
+
+class ContractModel(BaseModel):
+    """Strict camelCase wire contract shared with the TypeScript consumer."""
+
+    model_config = ConfigDict(
+        alias_generator=_to_camel,
+        populate_by_name=True,
+        serialize_by_alias=True,
+        extra="forbid",
+    )
+
+
+class V2ExtractRequest(ContractModel):
     """Request body for ``POST /v2/extract-layout``."""
 
     url: str = Field(..., min_length=1, description="URL of the document to extract")
+    document_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Stable main-repository document identifier",
+    )
     file_name: Optional[str] = Field(
         default=None, description="Optional original filename for provenance"
     )
@@ -99,8 +134,8 @@ class V2ExtractRequest(BaseModel):
         )
 
 
-class Coordinates(BaseModel):
-    """Best-effort bounding box in PDF points (top-left origin)."""
+class Coordinates(ContractModel):
+    """Normalized bounding box (0..1, top-left origin)."""
 
     x: float
     y: float
@@ -108,7 +143,7 @@ class Coordinates(BaseModel):
     height: float
 
 
-class Block(BaseModel):
+class Block(ContractModel):
     """A single layout block on a page."""
 
     id: str
@@ -118,7 +153,7 @@ class Block(BaseModel):
     coordinates: Optional[Coordinates] = None
 
 
-class Cell(BaseModel):
+class Cell(ContractModel):
     """A single table cell."""
 
     row: int
@@ -129,7 +164,7 @@ class Cell(BaseModel):
     coordinates: Optional[Coordinates] = None
 
 
-class Table(BaseModel):
+class Table(ContractModel):
     """A structured table on a page."""
 
     id: str
@@ -139,17 +174,19 @@ class Table(BaseModel):
     cells: list[Cell] = Field(default_factory=list)
 
 
-class Page(BaseModel):
+class Page(ContractModel):
     """A single page in document space (1-based real source page number)."""
 
     page: int
     text: str
     markdown: str
     content_sha256: str
-    extraction_method: str  # digital | ocr | docling
+    extraction_method: Literal["digital", "ocr", "docling"]
     extraction_confidence: float
+    is_blank: bool
     scanned: bool
     requires_ocr: bool
+    image_coverage: float = 0.0
     source_file_name: Optional[str] = None
     source_member_name: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
@@ -157,42 +194,62 @@ class Page(BaseModel):
     tables: list[Table] = Field(default_factory=list)
 
 
-class Member(BaseModel):
+MemberStatus = Literal[
+    "extracted",
+    "skipped_budget",
+    "unsupported_format",
+    "unsafe_archive_path",
+    "corrupt_member",
+    "encrypted_member",
+    "extraction_failed",
+]
+
+
+class Member(ContractModel):
     """Provenance record for one archive member (or the sole single file)."""
 
     archive_file_name: Optional[str] = None
     member_file_name: str
     mime_type: Optional[str] = None
-    content_sha256: str
-    status: str  # extracted | skipped_unsupported | skipped_budget | failed
+    content_sha256: Optional[str] = None
+    status: MemberStatus
     pages: list[int] = Field(default_factory=list)
+    known_page_count: Optional[int] = None
     block_count: int = 0
     warnings: list[str] = Field(default_factory=list)
 
 
-class Budget(BaseModel):
+class Budget(ContractModel):
     """Truthful budget accounting for the request."""
 
     configured_max_pages: int
     configured_max_characters: int
     configured_timeout_ms: int
     total_pages: int = 0
+    processed_pages: int = 0
+    unknown_page_count: int = 0
     included_page_count: int = 0
     excluded_page_count: int = 0
     excluded_page_numbers: list[int] = Field(default_factory=list)
     exclusion_reasons: list[str] = Field(default_factory=list)
     included_character_count: int = 0
+    total_members: int = 0
+    processed_members: int = 0
+    excluded_members: int = 0
     input_was_truncated: bool = False
 
 
-class V2ExtractResponse(BaseModel):
+class V2ExtractResponse(ContractModel):
     """Response body for ``POST /v2/extract-layout``."""
 
     schema_version: int = SCHEMA_VERSION
+    document_id: str
     content_sha256: str
     extraction_profile: str = EXTRACTION_PROFILE
+    plain_text: str
     source_file_name: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
     budget: Budget
     members: list[Member] = Field(default_factory=list)
     pages: list[Page]
+    partial: bool = False

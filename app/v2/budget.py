@@ -37,6 +37,10 @@ class BudgetTracker:
     included_pages: int = field(default=0, init=False)
     included_characters: int = field(default=0, init=False)
     total_pages_seen: int = field(default=0, init=False)
+    unknown_page_count: int = field(default=0, init=False)
+    total_members: int = field(default=0, init=False)
+    processed_members: int = field(default=0, init=False)
+    excluded_members: int = field(default=0, init=False)
     excluded_page_numbers: list[int] = field(default_factory=list, init=False)
     exclusion_reasons: list[str] = field(default_factory=list, init=False)
     input_was_truncated: bool = field(default=False, init=False)
@@ -80,6 +84,18 @@ class BudgetTracker:
         """Record an included page and its character contribution."""
         self.included_pages += 1
         self.included_characters += page_char_count
+
+    def register_unknown_pages(self) -> None:
+        """Record that a skipped member's page count cannot be known safely."""
+        self.unknown_page_count += 1
+
+    def register_member(self, *, processed: bool) -> None:
+        """Record one enumerated archive member and its processing outcome."""
+        self.total_members += 1
+        if processed:
+            self.processed_members += 1
+        else:
+            self.excluded_members += 1
 
     def record_member_excluded(self, reason: str) -> None:
         """Record a member-level exclusion (not page-number specific)."""

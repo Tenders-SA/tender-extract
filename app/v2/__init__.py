@@ -1,5 +1,5 @@
-"""V2 layout extraction package (additive endpoint, ``POST /v2/extract-layout``).
+"""Governed layout extraction (``POST /v1/analysis-layout``).
 
-v1 endpoints are untouched; this package shares only proven download and
-parsing helpers with v1.
+The legacy ``/v1/extract`` endpoint is untouched. ``/v2/extract-layout`` is a
+compatibility alias for the governed route.
 """

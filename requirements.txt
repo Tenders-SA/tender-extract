@@ -2,38 +2,35 @@
 # Python 3.12 compatible, optimized for Cloud Run
 
 # Core web framework
-fastapi>=0.115.0
-pydantic>=2.5.0
+fastapi>=0.115.0,<0.130
+pydantic>=2.5.0,<3
 
 # PDF processing (PyMuPDF for 5-10x faster extraction)
-PyMuPDF>=1.24.0
+PyMuPDF>=1.24.0,<2
 
 # HTTP client for URL fetching
-httpx>=0.27.0
+httpx>=0.27.0,<1
 
 # ASGI server
-gunicorn>=21.0.0
-uvicorn[standard]>=0.30.0
+gunicorn>=21.0.0,<24
+uvicorn[standard]>=0.30.0,<1
 
 # File upload support
-python-multipart>=0.0.9
+python-multipart>=0.0.9,<1
 
 # Optional: For monitoring worker crashes (used in gunicorn.conf.py)
-psutil>=5.9.0
+psutil>=5.9.0,<8
 
 # Office document format support
-python-docx>=1.1.2          # DOCX extraction
-openpyxl>=3.1.5              # XLSX extraction
-xlrd>=2.0.1                  # XLS (legacy Excel) extraction
-python-pptx>=1.0.2           # PPTX extraction
-odfpy>=1.3.0                 # ODT extraction
-striprtf>=0.0.30             # RTF extraction
-chardet>=5.2.0               # Character encoding detection for text files
+python-docx>=1.1.2,<2          # DOCX extraction
+openpyxl>=3.1.5,<4             # XLSX extraction
+xlrd>=2.0.1,<3                 # XLS (legacy Excel) extraction
+python-pptx>=1.0.2,<2          # PPTX extraction
+odfpy>=1.3.0,<2                # ODT extraction
+striprtf>=0.0.30,<1            # RTF extraction
+chardet>=5.2.0,<6              # Character encoding detection for text files
 
 # OCPO restricted supplier PDF parsing (tabular extraction)
-camelot-py[cv]
+camelot-py>=1.0.0,<2
 
-# Development dependencies (install with: pip install -r requirements.txt)
-# mypy>=1.13.0
-# pytest>=8.0.0
-# pytest-asyncio>=0.24.0
+# Development and CI dependencies live in requirements-dev.txt.

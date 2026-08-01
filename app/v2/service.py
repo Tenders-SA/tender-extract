@@ -1,18 +1,8 @@
-"""V2 layout extraction orchestration.
+"""Analysis-layout extraction orchestration.
 
-Additive endpoint logic for ``POST /v2/extract-layout``. Reuses the
-existing secure download path (``_fetch_document_from_url``) and the
-v1 extractor registry for non-PDF file dispatch; v1 behavior is untouched.
-
-Flow:
-1. Request validation and defaults (schemas.V2ExtractRequest).
-2. Safe document acquisition (reused URL fetch).
-3. File-type dispatch (PDF / ZIP / other supported).
-4. Page/block extraction (PyMuPDF), table extraction, scan detection.
-5. Archive-member processing (app.v2.archive).
-6. Budget accounting (app.v2.budget).
-7. Stable hashing (app.v2.hashing).
-8. Response serialization (schemas.V2ExtractResponse).
+The service preserves the legacy ``/v1/extract`` implementation and owns the
+new governed layout contract. Document identity always hashes original bytes;
+page hashes are separate deterministic layout hashes.
 """
 
 import logging
@@ -34,10 +24,11 @@ from .budget import (
     BudgetTracker,
 )
 from .extraction import extract_page
-from .hashing import sha256_pages, sha256_text
+from .hashing import sha256_bytes, sha256_text
 from .schemas import (
     EXTRACTION_PROFILE,
     SCHEMA_VERSION,
+    TEXT_SEPARATOR,
     Budget,
     Member,
     Page,
@@ -52,7 +43,39 @@ _ZIP_MAGIC = b"PK\x03\x04"
 
 
 class V2ExtractionError(Exception):
-    """Raised when extraction cannot produce any page (non-fallback 5xx)."""
+    """Typed extraction error mapped by the HTTP router."""
+
+    status_code = 500
+    error_code = "extraction_failed"
+    client_message = "Extraction failed"
+
+
+class InvalidRequestError(V2ExtractionError):
+    status_code = 400
+    error_code = "invalid_request"
+    client_message = "Invalid extraction request"
+
+
+class UnsupportedMediaTypeError(V2ExtractionError):
+    status_code = 415
+    error_code = "unsupported_media_type"
+    client_message = "Unsupported document type"
+
+
+class UnsafeDocumentError(V2ExtractionError):
+    status_code = 422
+    error_code = "unsafe_document_structure"
+    client_message = "Unsafe or invalid document structure"
+
+
+class ExtractionTimeoutError(V2ExtractionError):
+    status_code = 504
+    error_code = "extraction_timeout"
+    client_message = "Extraction timed out"
+
+
+class InternalExtractionError(V2ExtractionError):
+    pass
 
 
 def _detect_kind(data: bytes) -> str:
@@ -64,12 +87,44 @@ def _detect_kind(data: bytes) -> str:
 
 
 def _run_budget_checks(budget: BudgetTracker) -> Optional[str]:
-    """Return an exclusion reason when budgets/clock force a stop, else None."""
     if budget.timeout_exceeded():
         return TIMEOUT_EXCEEDED
     if not budget.pages_remaining():
         return MAX_PAGES_EXCEEDED
+    if budget.included_characters >= budget.max_characters:
+        return MAX_CHARACTERS_EXCEEDED
     return None
+
+
+def _append_warning(warnings: list[str], warning: str) -> None:
+    if warning not in warnings:
+        warnings.append(warning)
+
+
+def _known_pdf_page_count(data: bytes) -> Optional[int]:
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception:
+        return None
+    try:
+        if doc.needs_pass:
+            return None
+        return len(doc)
+    finally:
+        doc.close()
+
+
+def _record_known_excluded_pages(
+    budget: BudgetTracker,
+    *,
+    count: int,
+    offset: int,
+    reason: str,
+) -> None:
+    for source_index in range(count):
+        page_number = offset + source_index + 1
+        budget.register_page_seen()
+        budget.register_page_excluded(page_number, reason)
 
 
 def _process_pdf(
@@ -84,97 +139,330 @@ def _process_pdf(
     members: list[Member],
     warnings: list[str],
     doc_page_offset: int,
-) -> tuple[list[Page], int, Member, int]:
-    """Extract one PDF (single file or archive member) into combined document space.
-
-    Returns (pages, doc_page_offset, member, next_doc_page_offset).
-    """
+) -> tuple[int, Member]:
+    """Extract one PDF and return its next combined-document page offset."""
+    member_hash = sha256_bytes(data)
     try:
         doc = fitz.open(stream=data, filetype="pdf")
     except Exception as exc:
-        member = failed_member_record(member_name, archive_file_name, "application/pdf", f"pdf_open_failed: {exc}")
-        budget.record_member_excluded("member_failed")
-        warnings.append(f"member_failed: {member_name}")
+        if archive_file_name is None:
+            raise UnsafeDocumentError("Invalid PDF structure") from exc
+        member = failed_member_record(
+            member_name,
+            archive_file_name,
+            "application/pdf",
+            "pdf_open_failed",
+            status="corrupt_member",
+            content_sha256=member_hash,
+        )
         members.append(member)
-        return pages, doc_page_offset, member, doc_page_offset
+        budget.record_member_excluded("corrupt_member")
+        _append_warning(warnings, f"corrupt_member:{member_name}")
+        return doc_page_offset, member
 
     try:
+        if doc.needs_pass:
+            if archive_file_name is None:
+                raise UnsafeDocumentError("Encrypted PDF cannot be extracted")
+            member = failed_member_record(
+                member_name,
+                archive_file_name,
+                "application/pdf",
+                "encrypted_pdf",
+                status="encrypted_member",
+                content_sha256=member_hash,
+            )
+            members.append(member)
+            budget.record_member_excluded("encrypted_member")
+            _append_warning(warnings, f"encrypted_member:{member_name}")
+            return doc_page_offset, member
+
         total_pages = len(doc)
         member_pages: list[int] = []
+        member_warnings: list[str] = []
         block_count = 0
-        member_page_texts: list[str] = []
         early_stop_reason: Optional[str] = None
         stopped_at_source_index: Optional[int] = None
 
         for source_index in range(total_pages):
-            doc_page_number = doc_page_offset + source_index + 1
+            page_number = doc_page_offset + source_index + 1
             budget.register_page_seen()
-
-            if budget.timeout_exceeded():
-                budget.register_page_excluded(doc_page_number, TIMEOUT_EXCEEDED)
-                budget.record_member_excluded(TIMEOUT_EXCEEDED)
-                warnings.append("timeout_exceeded_mid_extraction")
-                early_stop_reason = TIMEOUT_EXCEEDED
-                stopped_at_source_index = source_index
-                break
-            if not budget.pages_remaining():
-                budget.register_page_excluded(doc_page_number, MAX_PAGES_EXCEEDED)
-                budget.record_member_excluded(MAX_PAGES_EXCEEDED)
-                early_stop_reason = MAX_PAGES_EXCEEDED
+            stop_reason = _run_budget_checks(budget)
+            if stop_reason is not None:
+                budget.register_page_excluded(page_number, stop_reason)
+                budget.record_member_excluded(stop_reason)
+                early_stop_reason = stop_reason
                 stopped_at_source_index = source_index
                 break
 
-            page_obj = extract_page(
-                doc[source_index],
-                page_number=doc_page_number,
-                include_tables=include_tables,
-                include_coordinates=include_coordinates,
-                ocr_enabled=ocr_enabled,
-            )
+            try:
+                page_obj = extract_page(
+                    doc[source_index],
+                    page_number=page_number,
+                    include_tables=include_tables,
+                    include_coordinates=include_coordinates,
+                    ocr_enabled=ocr_enabled,
+                )
+            except Exception as exc:
+                reason = f"page_extraction_failed:p{page_number}:{type(exc).__name__}"
+                budget.register_page_excluded(page_number, "page_extraction_failed")
+                budget.record_member_excluded("page_extraction_failed")
+                member_warnings.append(reason)
+                _append_warning(warnings, reason)
+                continue
 
-            char_count = len(page_obj.text)
-
-            if not budget.can_include_page(char_count):
-                budget.register_page_excluded(doc_page_number, MAX_CHARACTERS_EXCEEDED)
+            character_count = len(page_obj.text)
+            if not budget.can_include_page(character_count):
+                budget.register_page_excluded(page_number, MAX_CHARACTERS_EXCEEDED)
                 budget.record_member_excluded(MAX_CHARACTERS_EXCEEDED)
-                warnings.append("max_characters_exceeded_page_excluded")
+                member_warnings.append(f"page_skipped_budget:p{page_number}")
                 continue
 
             page_obj.source_file_name = archive_file_name or member_name
             page_obj.source_member_name = member_name if archive_file_name else None
-
-            budget.register_page_included(char_count)
+            budget.register_page_included(character_count)
             pages.append(page_obj)
-            member_pages.append(doc_page_number)
+            member_pages.append(page_number)
             block_count += len(page_obj.blocks)
-            member_page_texts.append(page_obj.text)
+            member_warnings.extend(page_obj.warnings)
 
-        # Pages after an early stop are known (len(doc)) — register them so
-        # the budget accounting is truthful without extra extraction work.
         if early_stop_reason is not None and stopped_at_source_index is not None:
-            for source_index in range(stopped_at_source_index + 1, total_pages):
-                doc_page_number = doc_page_offset + source_index + 1
-                budget.register_page_seen()
-                budget.register_page_excluded(doc_page_number, early_stop_reason)
+            remaining = total_pages - stopped_at_source_index - 1
+            _record_known_excluded_pages(
+                budget,
+                count=remaining,
+                offset=doc_page_offset + stopped_at_source_index + 1,
+                reason=early_stop_reason,
+            )
 
         member = Member(
             archive_file_name=archive_file_name,
             member_file_name=member_name,
             mime_type="application/pdf",
-            content_sha256=sha256_pages(member_page_texts) if member_page_texts else sha256_text(""),
-            status="extracted",
+            content_sha256=member_hash,
+            status="extracted" if member_pages else "skipped_budget",
             pages=member_pages,
+            known_page_count=total_pages,
             block_count=block_count,
-            warnings=[],
+            warnings=list(dict.fromkeys(member_warnings)),
         )
         members.append(member)
-        return pages, doc_page_offset, member, doc_page_offset + total_pages
-
+        return doc_page_offset + total_pages, member
     finally:
-        try:
-            doc.close()
-        except Exception:
-            pass
+        doc.close()
+
+
+def _process_non_pdf_member(
+    data: bytes,
+    member_name: str,
+    archive_file_name: Optional[str],
+    budget: BudgetTracker,
+    pages: list[Page],
+    members: list[Member],
+    warnings: list[str],
+    doc_page_offset: int,
+) -> tuple[int, Member]:
+    from ..extractors import ExtractorRegistry
+
+    member_hash = sha256_bytes(data)
+    extractor = ExtractorRegistry.get_extractor(data, filename=member_name)
+    if extractor is None:
+        member = unsupported_member_record(
+            member_name,
+            archive_file_name,
+            "unsupported_format",
+            status="unsupported_format",
+        )
+        member.content_sha256 = member_hash
+        members.append(member)
+        budget.record_member_excluded("unsupported_format")
+        return doc_page_offset, member
+
+    try:
+        result = extractor.extract(data, filename=member_name)
+    except Exception as exc:
+        logger.warning(
+            "analysis_layout_member_failed",
+            extra={"member": member_name, "error_type": type(exc).__name__},
+        )
+        member = failed_member_record(
+            member_name,
+            archive_file_name,
+            mime_for_name(member_name),
+            "member_extraction_failed",
+            content_sha256=member_hash,
+        )
+        members.append(member)
+        budget.record_member_excluded("extraction_failed")
+        _append_warning(warnings, f"extraction_failed:{member_name}")
+        return doc_page_offset, member
+
+    full_text = (result.full_text or "").strip()
+    page_number = doc_page_offset + 1
+    budget.register_page_seen()
+    if not budget.can_include_page(len(full_text)):
+        budget.register_page_excluded(page_number, MAX_CHARACTERS_EXCEEDED)
+        budget.record_member_excluded(MAX_CHARACTERS_EXCEEDED)
+        member = budget_skipped_member_record(
+            member_name, archive_file_name, "skipped_budget_max_characters"
+        )
+        member.content_sha256 = member_hash
+        member.known_page_count = 1
+        members.append(member)
+        return doc_page_offset + 1, member
+
+    page_obj = Page(
+        page=page_number,
+        text=full_text,
+        markdown=full_text,
+        content_sha256=sha256_text(full_text),
+        extraction_method="digital",
+        extraction_confidence=max(0.0, min(1.0, result.confidence or 0.0)),
+        is_blank=not bool(full_text),
+        scanned=False,
+        requires_ocr=False,
+        image_coverage=0.0,
+        source_file_name=archive_file_name or member_name,
+        source_member_name=member_name if archive_file_name else None,
+        warnings=["layout_unavailable_for_format"],
+        blocks=[],
+        tables=[],
+    )
+    budget.register_page_included(len(full_text))
+    pages.append(page_obj)
+    member = Member(
+        archive_file_name=archive_file_name,
+        member_file_name=member_name,
+        mime_type=mime_for_name(member_name),
+        content_sha256=member_hash,
+        status="extracted",
+        pages=[page_number],
+        known_page_count=1,
+        block_count=0,
+        warnings=[],
+    )
+    members.append(member)
+    return doc_page_offset + 1, member
+
+
+def _record_budget_skipped_member(
+    data: bytes,
+    member_name: str,
+    archive_file_name: str,
+    budget: BudgetTracker,
+    members: list[Member],
+    doc_page_offset: int,
+    reason: str,
+) -> int:
+    member = budget_skipped_member_record(member_name, archive_file_name, reason)
+    member.content_sha256 = sha256_bytes(data)
+    known_pages = _known_pdf_page_count(data) if _detect_kind(data) == "pdf" else None
+    member.known_page_count = known_pages
+    if known_pages is None:
+        budget.register_unknown_pages()
+    else:
+        _record_known_excluded_pages(
+            budget,
+            count=known_pages,
+            offset=doc_page_offset,
+            reason=reason,
+        )
+        doc_page_offset += known_pages
+    budget.record_member_excluded(reason)
+    members.append(member)
+    return doc_page_offset
+
+
+def _extract_archive(
+    data: bytes,
+    file_name: Optional[str],
+    request: V2ExtractRequest,
+    budget: BudgetTracker,
+    pages: list[Page],
+    members: list[Member],
+    warnings: list[str],
+) -> None:
+    archive_file_name = file_name or "archive.zip"
+    try:
+        processor = ArchiveProcessor(data, archive_file_name=archive_file_name, budget=budget)
+    except ValueError as exc:
+        raise UnsafeDocumentError("Invalid ZIP archive") from exc
+
+    try:
+        if not processor.is_within_limits():
+            raise UnsafeDocumentError("Archive safety limits exceeded")
+
+        doc_page_offset = 0
+        for member_name, member_bytes, entry_status in processor.iter_members():
+            if entry_status != "extracted" or member_bytes is None:
+                member = unsupported_member_record(
+                    member_name,
+                    archive_file_name,
+                    entry_status,
+                    status=entry_status,
+                )
+                members.append(member)
+                budget.register_member(processed=False)
+                budget.record_member_excluded(entry_status)
+                _append_warning(warnings, f"{entry_status}:{member_name}")
+                continue
+
+            stop_reason = _run_budget_checks(budget)
+            if stop_reason is not None:
+                doc_page_offset = _record_budget_skipped_member(
+                    member_bytes,
+                    member_name,
+                    archive_file_name,
+                    budget,
+                    members,
+                    doc_page_offset,
+                    stop_reason,
+                )
+                budget.register_member(processed=False)
+                _append_warning(warnings, f"skipped_budget:{member_name}")
+                continue
+
+            kind = _detect_kind(member_bytes)
+            if kind == "zip":
+                member = unsupported_member_record(
+                    member_name,
+                    archive_file_name,
+                    "nested_archive_unsupported",
+                    status="unsupported_format",
+                )
+                member.content_sha256 = sha256_bytes(member_bytes)
+                members.append(member)
+                budget.register_member(processed=False)
+                budget.record_member_excluded("unsupported_format")
+                continue
+            if kind == "pdf":
+                doc_page_offset, member = _process_pdf(
+                    member_bytes,
+                    member_name,
+                    archive_file_name,
+                    budget,
+                    request.include_tables,
+                    request.include_coordinates,
+                    request.ocr_enabled,
+                    pages,
+                    members,
+                    warnings,
+                    doc_page_offset,
+                )
+            else:
+                doc_page_offset, member = _process_non_pdf_member(
+                    member_bytes,
+                    member_name,
+                    archive_file_name,
+                    budget,
+                    pages,
+                    members,
+                    warnings,
+                    doc_page_offset,
+                )
+            budget.register_member(processed=member.status == "extracted")
+    finally:
+        processor.close()
 
 
 def _extract_single_document(
@@ -187,244 +475,38 @@ def _extract_single_document(
     members: list[Member],
     warnings: list[str],
 ) -> None:
-    """Extract a single non-archive file (PDF or other supported format)."""
+    member_name = file_name or ("document.pdf" if kind == "pdf" else "document")
     if kind == "pdf":
-        _process_pdf(
+        _offset, member = _process_pdf(
             data,
-            member_name=file_name or "document.pdf",
-            archive_file_name=None,
-            budget=budget,
-            include_tables=request.include_tables,
-            include_coordinates=request.include_coordinates,
-            ocr_enabled=request.ocr_enabled,
-            pages=pages,
-            members=members,
-            warnings=warnings,
-            doc_page_offset=0,
+            member_name,
+            None,
+            budget,
+            request.include_tables,
+            request.include_coordinates,
+            request.ocr_enabled,
+            pages,
+            members,
+            warnings,
+            0,
         )
-        return
-
-    # Non-PDF single file: dispatch through the existing v1 registry and
-    # emit a single synthetic page (no real page numbers exist for these).
-    from ..extractors import ExtractorRegistry  # lazy: avoids import cycles
-
-    extractor = ExtractorRegistry.get_extractor(data, filename=file_name)
-    if extractor is None:
-        raise V2ExtractionError("Unsupported document type")
-
-    try:
-        result = extractor.extract(data, filename=file_name)
-    except Exception as exc:
-        logger.warning("v2_non_pdf_extraction_failed", extra={"member": file_name, "error": str(exc)})
-        raise V2ExtractionError(f"Extraction failed: {exc}") from exc
-
-    full_text = (result.full_text or "").strip()
-    char_count = len(full_text)
-
-    budget.register_page_seen()
-    if not budget.can_include_page(char_count):
-        budget.register_page_excluded(1, MAX_CHARACTERS_EXCEEDED)
-        warnings.append("max_characters_exceeded_page_excluded")
-        return
-
-    page_obj = Page(
-        page=1,
-        text=full_text,
-        markdown=full_text,
-        content_sha256=sha256_text(full_text),
-        extraction_method="digital",
-        extraction_confidence=result.confidence or 0.9,
-        scanned=False,
-        requires_ocr=False,
-        source_file_name=file_name,
-        source_member_name=None,
-        warnings=["layout_unavailable_for_format"] if kind != "pdf" else [],
-        blocks=[],
-        tables=[],
-    )
-    budget.register_page_included(char_count)
-    pages.append(page_obj)
-
-    members.append(
-        Member(
-            archive_file_name=None,
-            member_file_name=file_name or "document",
-            mime_type=mime_for_name(file_name or "") if file_name else None,
-            content_sha256=sha256_text(full_text),
-            status="extracted",
-            pages=[1],
-            block_count=0,
-            warnings=[],
-        )
-    )
-
-
-def _extract_archive(
-    data: bytes,
-    file_name: Optional[str],
-    request: V2ExtractRequest,
-    budget: BudgetTracker,
-    pages: list[Page],
-    members: list[Member],
-    warnings: list[str],
-) -> None:
-    """Extract a ZIP archive member-by-member with provenance."""
-    archive_file_name = file_name or "archive.zip"
-
-    try:
-        processor = ArchiveProcessor(data, archive_file_name=archive_file_name, budget=budget)
-    except ValueError as exc:
-        raise V2ExtractionError(str(exc)) from exc
-
-    try:
-        if not processor.is_within_limits():
-            budget.record_member_excluded("archive_exceeds_limits")
-            warnings.append("archive_exceeds_limits")
-            members.append(
-                unsupported_member_record("__archive__", archive_file_name, "archive_exceeds_limits")
+    else:
+        try:
+            _offset, member = _process_non_pdf_member(
+                data,
+                member_name,
+                None,
+                budget,
+                pages,
+                members,
+                warnings,
+                0,
             )
-            return
-
-        doc_page_offset = 0
-        for member_name, member_bytes, supported in processor.iter_members():
-            if not supported:
-                reason = "unsafe_archive_path" if member_bytes is None and member_name else "unsupported_member"
-                budget.record_member_excluded("member_unsupported")
-                warnings.append(f"member_skipped_unsupported: {member_name}")
-                members.append(unsupported_member_record(member_name, archive_file_name, reason))
-                continue
-
-            if budget.timeout_exceeded():
-                budget.record_member_excluded(TIMEOUT_EXCEEDED)
-                warnings.append("timeout_exceeded_mid_archive")
-                members.append(
-                    budget_skipped_member_record(member_name, archive_file_name, "skipped_budget_timeout")
-                )
-                break
-            if not budget.pages_remaining():
-                budget.record_member_excluded(MAX_PAGES_EXCEEDED)
-                warnings.append("max_pages_exceeded_mid_archive")
-                members.append(
-                    budget_skipped_member_record(member_name, archive_file_name, "skipped_budget_max_pages")
-                )
-                break
-
-            kind = _detect_kind(member_bytes)
-            if kind == "pdf":
-                _, doc_page_offset, _member, doc_page_offset = _process_pdf(
-                    member_bytes,
-                    member_name=member_name,
-                    archive_file_name=archive_file_name,
-                    budget=budget,
-                    include_tables=request.include_tables,
-                    include_coordinates=request.include_coordinates,
-                    ocr_enabled=request.ocr_enabled,
-                    pages=pages,
-                    members=members,
-                    warnings=warnings,
-                    doc_page_offset=doc_page_offset,
-                )
-            elif kind == "zip":
-                budget.record_member_excluded("member_unsupported")
-                warnings.append(f"nested_archive_skipped: {member_name}")
-                members.append(
-                    unsupported_member_record(member_name, archive_file_name, "nested_archive_unsupported")
-                )
-            else:
-                doc_page_offset = _process_non_pdf_member(
-                    member_bytes,
-                    member_name=member_name,
-                    archive_file_name=archive_file_name,
-                    request=request,
-                    budget=budget,
-                    pages=pages,
-                    members=members,
-                    warnings=warnings,
-                    doc_page_offset=doc_page_offset,
-                )
-    finally:
-        processor.close()
-
-
-def _process_non_pdf_member(
-    data: bytes,
-    member_name: str,
-    archive_file_name: Optional[str],
-    request: V2ExtractRequest,
-    budget: BudgetTracker,
-    pages: list[Page],
-    members: list[Member],
-    warnings: list[str],
-    doc_page_offset: int,
-) -> int:
-    """Extract a non-PDF archive member via the v1 registry (one synthetic page)."""
-    from ..extractors import ExtractorRegistry  # lazy: avoids import cycles
-
-    extractor = ExtractorRegistry.get_extractor(data, filename=member_name)
-    if extractor is None:
-        budget.record_member_excluded("member_unsupported")
-        warnings.append(f"member_unsupported: {member_name}")
-        members.append(
-            unsupported_member_record(member_name, archive_file_name, "member_unsupported_format")
-        )
-        return doc_page_offset
-
-    doc_page_number = doc_page_offset + 1
-
-    try:
-        result = extractor.extract(data, filename=member_name)
-    except Exception as exc:
-        budget.record_member_excluded("member_failed")
-        warnings.append(f"member_failed: {member_name}")
-        members.append(
-            failed_member_record(member_name, archive_file_name, mime_for_name(member_name), f"extraction_failed: {exc}")
-        )
-        return doc_page_offset
-
-    full_text = (result.full_text or "").strip()
-    char_count = len(full_text)
-
-    budget.register_page_seen()
-    if not budget.can_include_page(char_count):
-        budget.register_page_excluded(doc_page_number, MAX_CHARACTERS_EXCEEDED)
-        budget.record_member_excluded(MAX_CHARACTERS_EXCEEDED)
-        warnings.append(f"member_skipped_budget: {member_name}")
-        members.append(
-            budget_skipped_member_record(member_name, archive_file_name, "skipped_budget_max_characters")
-        )
-        return doc_page_offset
-
-    page_obj = Page(
-        page=doc_page_number,
-        text=full_text,
-        markdown=full_text,
-        content_sha256=sha256_text(full_text),
-        extraction_method="digital",
-        extraction_confidence=result.confidence or 0.9,
-        scanned=False,
-        requires_ocr=False,
-        source_file_name=archive_file_name,
-        source_member_name=member_name,
-        warnings=["layout_unavailable_for_format"],
-        blocks=[],
-        tables=[],
-    )
-    budget.register_page_included(char_count)
-    pages.append(page_obj)
-
-    members.append(
-        Member(
-            archive_file_name=archive_file_name,
-            member_file_name=member_name,
-            mime_type=mime_for_name(member_name),
-            content_sha256=sha256_text(full_text),
-            status="extracted",
-            pages=[doc_page_number],
-            block_count=0,
-            warnings=[],
-        )
-    )
-    return doc_page_offset + 1
+        except Exception as exc:
+            raise InternalExtractionError("Non-PDF extraction failed") from exc
+        if member.status == "unsupported_format":
+            raise UnsupportedMediaTypeError("Unsupported document type")
+    budget.register_member(processed=member.status == "extracted")
 
 
 def run_extraction(
@@ -432,54 +514,80 @@ def run_extraction(
     file_name: Optional[str],
     request: V2ExtractRequest,
 ) -> V2ExtractResponse:
-    """Run the full v2 layout extraction pipeline."""
+    """Run the complete governed layout extraction pipeline."""
+    if not data:
+        raise InvalidRequestError("Document is empty")
+
+    document_hash = sha256_bytes(data)
     max_pages, max_characters, timeout_ms = request.resolved_budgets()
-    budget = BudgetTracker(max_pages=max_pages, max_characters=max_characters, timeout_ms=timeout_ms)
+    budget = BudgetTracker(
+        max_pages=max_pages,
+        max_characters=max_characters,
+        timeout_ms=timeout_ms,
+    )
     budget.start()
 
     pages: list[Page] = []
     members: list[Member] = []
     warnings: list[str] = []
-
     kind = _detect_kind(data)
 
     if kind == "zip":
-        _extract_archive(
-            data, file_name, request, budget, pages, members, warnings,
-        )
+        _extract_archive(data, file_name, request, budget, pages, members, warnings)
     else:
         _extract_single_document(
-            data, kind, file_name, request, budget, pages, members, warnings,
+            data, kind, file_name, request, budget, pages, members, warnings
         )
 
     if not pages:
         if TIMEOUT_EXCEEDED in budget.exclusion_reasons:
-            raise V2ExtractionError("Extraction timed out before any page could be produced")
-        raise V2ExtractionError("No extractable pages could be produced")
+            raise ExtractionTimeoutError("No page completed before the timeout")
+        statuses = {member.status for member in members}
+        if statuses and statuses <= {"unsupported_format"}:
+            raise UnsupportedMediaTypeError("No supported archive members")
+        if statuses & {"unsafe_archive_path", "corrupt_member", "encrypted_member"}:
+            raise UnsafeDocumentError("No usable pages in archive")
+        raise InternalExtractionError("No extractable pages could be produced")
 
-    included_texts = [page.text for page in pages]
-    document_hash = sha256_pages(included_texts)
-
+    plain_text = TEXT_SEPARATOR.join(page.text for page in pages)
+    excluded_page_count = max(0, budget.total_pages_seen - budget.included_pages)
     budget_obj = Budget(
         configured_max_pages=max_pages,
         configured_max_characters=max_characters,
         configured_timeout_ms=timeout_ms,
         total_pages=budget.total_pages_seen,
+        processed_pages=budget.included_pages,
+        unknown_page_count=budget.unknown_page_count,
         included_page_count=budget.included_pages,
-        excluded_page_count=budget.total_pages_seen - budget.included_pages,
-        excluded_page_numbers=sorted(budget.excluded_page_numbers),
+        excluded_page_count=excluded_page_count,
+        excluded_page_numbers=sorted(set(budget.excluded_page_numbers)),
         exclusion_reasons=budget.exclusion_reasons,
         included_character_count=budget.included_characters,
+        total_members=budget.total_members,
+        processed_members=budget.processed_members,
+        excluded_members=budget.excluded_members,
         input_was_truncated=budget.input_was_truncated,
+    )
+    partial = (
+        budget.input_was_truncated
+        or any(member.status != "extracted" for member in members)
+        or any(
+            warning.startswith(("table_", "text_parser_failed"))
+            for page in pages
+            for warning in page.warnings
+        )
     )
 
     return V2ExtractResponse(
         schema_version=SCHEMA_VERSION,
+        document_id=request.document_id or document_hash,
         content_sha256=document_hash,
         extraction_profile=EXTRACTION_PROFILE,
+        plain_text=plain_text,
         source_file_name=file_name,
-        warnings=warnings,
+        warnings=list(dict.fromkeys(warnings)),
         budget=budget_obj,
         members=members,
         pages=pages,
+        partial=partial,
     )

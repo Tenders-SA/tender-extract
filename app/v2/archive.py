@@ -22,6 +22,10 @@ from .schemas import Member
 
 MAX_ARCHIVE_MEMBERS = int(__import__("os").getenv("V2_MAX_ARCHIVE_MEMBERS", "200"))
 MAX_MEMBER_SIZE = int(__import__("os").getenv("V2_MAX_MEMBER_SIZE_BYTES", str(100 * 1024 * 1024)))
+MAX_ARCHIVE_EXPANDED_SIZE = int(
+    __import__("os").getenv("V2_MAX_ARCHIVE_EXPANDED_BYTES", str(250 * 1024 * 1024))
+)
+MAX_COMPRESSION_RATIO = float(__import__("os").getenv("V2_MAX_ZIP_COMPRESSION_RATIO", "100"))
 
 # MIME overrides for formats the stdlib mimetypes map gets wrong or misses.
 _MIME_OVERRIDES: dict[str, str] = {
@@ -102,11 +106,15 @@ class ArchiveProcessor:
         budget: BudgetTracker,
         max_members: int = MAX_ARCHIVE_MEMBERS,
         max_member_size: int = MAX_MEMBER_SIZE,
+        max_expanded_size: int = MAX_ARCHIVE_EXPANDED_SIZE,
+        max_compression_ratio: float = MAX_COMPRESSION_RATIO,
     ):
         self.archive_file_name = archive_file_name
         self.budget = budget
         self.max_members = max_members
         self.max_member_size = max_member_size
+        self.max_expanded_size = max_expanded_size
+        self.max_compression_ratio = max_compression_ratio
 
         try:
             self.zip = ZipFile(BytesIO(data))
@@ -131,42 +139,51 @@ class ArchiveProcessor:
         total = 0
         for info in self._members:
             total += info.file_size
-            if info.file_size > self.max_member_size or info.compress_size > self.max_member_size:
+            if info.file_size > self.max_member_size:
                 return False
-            if total > self.max_member_size:
+            compressed = max(info.compress_size, 1)
+            if info.file_size / compressed > self.max_compression_ratio:
+                return False
+            if total > self.max_expanded_size:
                 return False
         return True
 
     def iter_members(self):
-        """Yield (member_name, member_bytes, is_supported) in archive order."""
+        """Yield ``(name, bytes, status)`` for every member in archive order."""
         for info in self._members:
             if not _is_safe_member_name(info.filename):
-                yield info.filename, None, False
+                yield info.filename, None, "unsafe_archive_path"
                 continue
             if is_unsupported_member(info.filename):
-                yield info.filename, None, False
+                yield info.filename, None, "unsupported_format"
+                continue
+            if info.flag_bits & 0x1:
+                yield info.filename, None, "encrypted_member"
                 continue
             try:
                 member_bytes = self.zip.read(info)
             except Exception:
-                yield info.filename, None, False
+                yield info.filename, None, "corrupt_member"
                 continue
             if not member_bytes:
-                yield info.filename, None, False
+                yield info.filename, None, "corrupt_member"
                 continue
-            yield info.filename, member_bytes, True
+            yield info.filename, member_bytes, "extracted"
 
 
 def unsupported_member_record(
-    member_name: str, archive_file_name: Optional[str], reason: str
+    member_name: str,
+    archive_file_name: Optional[str],
+    reason: str,
+    status: str = "unsupported_format",
 ) -> Member:
     """Build a Member record for a skipped (unsupported/unsafe) member."""
     return Member(
         archive_file_name=archive_file_name,
         member_file_name=member_name,
         mime_type=None,
-        content_sha256="",
-        status="skipped_unsupported",
+        content_sha256=None,
+        status=status,
         pages=[],
         block_count=0,
         warnings=[reason],
@@ -174,15 +191,20 @@ def unsupported_member_record(
 
 
 def failed_member_record(
-    member_name: str, archive_file_name: Optional[str], mime: Optional[str], reason: str
+    member_name: str,
+    archive_file_name: Optional[str],
+    mime: Optional[str],
+    reason: str,
+    status: str = "extraction_failed",
+    content_sha256: Optional[str] = None,
 ) -> Member:
     """Build a Member record for a member whose extraction failed."""
     return Member(
         archive_file_name=archive_file_name,
         member_file_name=member_name,
         mime_type=mime,
-        content_sha256="",
-        status="failed",
+        content_sha256=content_sha256,
+        status=status,
         pages=[],
         block_count=0,
         warnings=[reason],
@@ -197,7 +219,7 @@ def budget_skipped_member_record(
         archive_file_name=archive_file_name,
         member_file_name=member_name,
         mime_type=mime_for_name(member_name),
-        content_sha256="",
+        content_sha256=None,
         status="skipped_budget",
         pages=[],
         block_count=0,

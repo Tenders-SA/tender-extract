@@ -18,8 +18,9 @@ threads = int(os.environ.get("GUNICORN_THREADS", "1"))
 
 # ============= TIMEOUT CONFIGURATION =============
 
-# Worker timeout - CRITICAL for fixing "CRITICAL WORKER TIMEOUT"
-# Default is 30s, increase for PDF processing
+# Worker timeout. The analysis-layout application deadline is derived from
+# this value and capped at least 10 seconds lower (90s by default vs 120s here),
+# so the API can return a typed 504 before Gunicorn aborts the worker.
 timeout = int(os.environ.get("GUNICORN_TIMEOUT", "120"))
 
 # Graceful timeout - time to finish requests during shutdown

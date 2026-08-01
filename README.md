@@ -185,6 +185,34 @@ The response shape is identical regardless of input format:
 | `raw_text_preview` | `string` | First 500 chars of extracted text |
 | `full_text` | `string` | Complete extracted text (up to 50KB) |
 
+### Extract Analysis Layout
+
+```
+POST /v1/analysis-layout
+```
+
+Returns the governed camelCase layout contract used by the Tenders-SA
+analysis pipeline: original-byte document identity, backward-compatible
+`plainText`, normalized coordinates, page/block/table provenance, page-quality
+and OCR-routing signals, archive-member outcomes, and truthful budget totals.
+The compatibility alias `POST /v2/extract-layout` returns the same contract but
+is omitted from OpenAPI; new consumers must use `/v1/analysis-layout`.
+
+CPU-heavy extraction runs in a bounded worker pool. OCR is not implemented by
+this endpoint: a page can return `requiresOcr: true`, but `extractionMethod`
+remains `digital` unless a later approved OCR stage actually contributes text.
+
+Typed errors use `{ "detail": { "code": "...", "message": "..." } }`:
+
+| Status | Meaning |
+|--------|---------|
+| `400` | Invalid request |
+| `415` | Unsupported media type |
+| `422` | Unsafe or invalid document/archive structure |
+| `502` | Remote document unavailable |
+| `504` | Fetch, capacity-wait, or extraction timeout |
+| `500` | Sanitized unexpected internal failure |
+
 ### Error Codes
 
 | Status | Code | Description |
@@ -208,8 +236,17 @@ The response shape is identical regardless of input format:
 | `ALLOWED_URL_HOSTS` | `etenders-api.tenders-sa.org, docs.tenders-sa.org, www.etenders.gov.za, etenders.gov.za` | Comma-separated trusted document URL hosts |
 | `GUNICORN_WORKERS` | `2` | Gunicorn worker processes |
 | `GUNICORN_TIMEOUT` | `120` | Gunicorn worker timeout (seconds) |
+| `ANALYSIS_LAYOUT_TIMEOUT_MS` | `90000` | Layout application deadline; automatically capped 10 seconds below `GUNICORN_TIMEOUT` |
+| `ANALYSIS_LAYOUT_MAX_CONCURRENCY` | `2` | Maximum CPU-heavy layout extractions per worker process |
+| `V2_MAX_PAGES_LIMIT` | `500` | Maximum accepted per-request page budget |
+| `V2_MAX_CHARACTERS_LIMIT` | `2000000` | Maximum accepted per-request character budget |
+| `V2_TIMEOUT_MS_LIMIT` | supervisor-derived | Maximum accepted request timeout, capped below Gunicorn |
 | `LOG_LEVEL` | `info` | Logging level |
 | `PORT` | `8080` | HTTP port |
+
+The default 90-second application deadline leaves a 30-second margin beneath
+the 120-second Gunicorn worker timeout. Even when environment values change,
+the application cap remains at least 10 seconds below the supervisor timeout.
 
 ---
 

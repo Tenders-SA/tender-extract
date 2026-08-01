@@ -79,7 +79,20 @@ def normalize(url: str) -> str | None:
         return urlunparse(parsed)
     except Exception:
         return None
-    
+
+
+def _safe_url_context(url: str) -> dict[str, str]:
+    """Return URL diagnostics without query strings, fragments, or credentials."""
+    try:
+        parsed = urlparse(url)
+        return {
+            "scheme": parsed.scheme,
+            "host": parsed.hostname or "",
+            "path": parsed.path[:160],
+        }
+    except Exception:
+        return {"scheme": "", "host": "", "path": ""}
+
 def _is_allowed_url(url: str) -> bool:
     """Allow only trusted HTTP(S) document sources."""
     try:
@@ -111,7 +124,7 @@ def _is_allowed_url(url: str) -> bool:
 async def _fetch_document_from_url(url: str) -> bytes:
     """Fetch document bytes from a trusted URL with safer limits and diagnostics."""
     if not _is_allowed_url(url):
-        logger.warning("Blocked extraction fetch for untrusted URL", {"url": url[:200]})
+        logger.warning("Blocked extraction fetch for untrusted URL", _safe_url_context(url))
         raise HTTPException(status_code=422, detail="URL host is not allowed for extraction")
 
     timeout = httpx.Timeout(
@@ -136,7 +149,10 @@ async def _fetch_document_from_url(url: str) -> bytes:
                                 detail=f"Fetched file exceeds maximum size of {MAX_FILE_SIZE // (1024 * 1024)}MB"
                             )
                     except ValueError:
-                        logger.warning("Invalid content-length header", {"url": url[:200], "content_length": content_length})
+                        logger.warning(
+                            "Invalid content-length header",
+                            {**_safe_url_context(url), "content_length": content_length},
+                        )
 
                 chunks: list[bytes] = []
                 total_size = 0
@@ -215,7 +231,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Additive v2 layout extraction endpoint (see app/v2/).
+# Additive governed analysis-layout endpoint (see app/v2/).
 from .v2.router import router as v2_router  # noqa: E402
 
 app.include_router(v2_router)
