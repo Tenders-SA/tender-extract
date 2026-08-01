@@ -20,7 +20,7 @@ from app.v2.budget import (
     TIMEOUT_EXCEEDED,
     BudgetTracker,
 )
-from app.v2.hashing import sha256_pages, sha256_text
+from app.v2.hashing import sha256_bytes, sha256_text
 from app.v2.schemas import EXTRACTION_PROFILE, SCHEMA_VERSION, V2ExtractRequest
 from app.v2.service import V2ExtractionError, run_extraction
 
@@ -193,7 +193,7 @@ def test_pages_are_sorted_in_document_order():
 
 def test_identical_content_produces_identical_hashes():
     data_a = _pdf_bytes(pages=2, text="Same content")
-    data_b = _pdf_bytes(pages=2, text="Same content")
+    data_b = data_a
 
     response_a = run_extraction(data_a, "a.pdf", _request())
     response_b = run_extraction(data_b, "b.pdf", _request())
@@ -217,11 +217,11 @@ def test_different_content_changes_hashes():
     assert response_a.pages[0].content_sha256 != response_b.pages[0].content_sha256
 
 
-def test_document_hash_matches_concatenated_page_hashes_scheme():
+def test_document_hash_matches_original_document_bytes():
     data = _pdf_bytes_varied(3)
     response = run_extraction(data, "hash.pdf", _request())
 
-    expected = sha256_pages([p.text for p in response.pages])
+    expected = sha256_bytes(data)
     assert response.content_sha256 == expected
     assert response.pages[0].content_sha256 == sha256_text(response.pages[0].text)
 
@@ -412,7 +412,7 @@ def test_unsupported_archive_members_reported_skipped():
 
     statuses = {m.member_file_name: m.status for m in response.members}
     assert statuses["spec.pdf"] == "extracted"
-    assert statuses["logo.png"] == "skipped_unsupported"
+    assert statuses["logo.png"] == "unsupported_format"
     assert statuses["notes.txt"] == "extracted"
     assert len(response.pages) == 2
     assert response.pages[1].source_member_name == "notes.txt"
@@ -427,7 +427,7 @@ def test_one_failed_member_does_not_erase_extracted_members():
 
     statuses = {m.member_file_name: m.status for m in response.members}
     assert statuses["good.pdf"] == "extracted"
-    assert statuses["broken.pdf"] == "failed"
+    assert statuses["broken.pdf"] == "corrupt_member"
     assert len(response.pages) == 1
     assert response.pages[0].text.strip() == "Good member"
 
@@ -544,7 +544,7 @@ def test_archive_path_traversal_is_rejected():
     assert "ok.pdf" in names
     assert statuses["ok.pdf"] == "extracted"
     assert "../evil.pdf" in names
-    assert statuses["../evil.pdf"] == "skipped_unsupported"
+    assert statuses["../evil.pdf"] == "unsafe_archive_path"
     assert len(response.pages) == 1
 
 
@@ -556,7 +556,7 @@ def test_absolute_and_unsafe_member_paths_rejected():
 
     statuses = {m.member_file_name: m.status for m in response.members}
     assert statuses["safe.pdf"] == "extracted"
-    assert statuses["/etc/passwd.pdf"] == "skipped_unsupported"
+    assert statuses["/etc/passwd.pdf"] == "unsafe_archive_path"
 
 
 def test_archive_bomb_size_limits_are_enforced(monkeypatch):
@@ -627,15 +627,17 @@ def test_endpoint_returns_200_and_identity_fields(monkeypatch):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["schema_version"] == 2
-    assert body["extraction_profile"] == "v2-layout-pymupdf"
-    assert body["source_file_name"] == "doc.pdf"
+    assert body["schemaVersion"] == 1
+    assert body["extractionProfile"] == "v1-pymupdf-layout"
+    assert body["sourceFileName"] == "doc.pdf"
+    assert body["documentId"]
+    assert body["plainText"]
     assert len(body["pages"]) == 2
     assert body["pages"][0]["page"] == 1
     assert body["pages"][1]["page"] == 2
 
 
-def test_endpoint_invalid_request_returns_422(monkeypatch):
+def test_endpoint_invalid_request_returns_400(monkeypatch):
     client, _ = _make_client(monkeypatch)
 
     response = client.post(
@@ -643,24 +645,24 @@ def test_endpoint_invalid_request_returns_422(monkeypatch):
         json={"url": "https://docs.tenders-sa.org/x.pdf", "max_pages": 0},
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.json()["detail"]
 
 
-def test_endpoint_missing_url_returns_422(monkeypatch):
+def test_endpoint_missing_url_returns_400(monkeypatch):
     client, _ = _make_client(monkeypatch)
 
     response = client.post("/v2/extract-layout", json={})
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
-def test_endpoint_empty_document_returns_5xx(monkeypatch):
+def test_endpoint_empty_document_returns_400(monkeypatch):
     client, docs = _make_client(monkeypatch)
     url = "https://docs.tenders-sa.org/docs/t1/empty.pdf"
     docs[url] = b""
 
     response = client.post("/v2/extract-layout", json={"url": url})
-    assert response.status_code == 500
+    assert response.status_code == 400
 
 
 def test_endpoint_timeout_returns_truncated_200_or_504(monkeypatch):
@@ -675,7 +677,7 @@ def test_endpoint_timeout_returns_truncated_200_or_504(monkeypatch):
 
     if response.status_code == 200:
         body = response.json()
-        assert body["budget"]["input_was_truncated"] is True
+        assert body["budget"]["inputWasTruncated"] is True
         assert len(body["pages"]) >= 1
     else:
         assert response.status_code == 504
@@ -695,11 +697,11 @@ def test_endpoint_zip_provenance_end_to_end(monkeypatch):
 
     assert response.status_code == 200
     body = response.json()
-    statuses = {m["member_file_name"]: m["status"] for m in body["members"]}
+    statuses = {m["memberFileName"]: m["status"] for m in body["members"]}
     assert statuses["spec.pdf"] == "extracted"
-    assert statuses["corrupt.pdf"] == "failed"
+    assert statuses["corrupt.pdf"] == "corrupt_member"
     assert len(body["pages"]) == 1
-    assert body["pages"][0]["source_member_name"] == "spec.pdf"
+    assert body["pages"][0]["sourceMemberName"] == "spec.pdf"
 
 
 # =========================================================================
@@ -707,9 +709,32 @@ def test_endpoint_zip_provenance_end_to_end(monkeypatch):
 # =========================================================================
 
 
-def test_v1_endpoint_still_registers():
+def test_v1_endpoint_still_behaves_as_an_endpoint(monkeypatch):
+    from fastapi.testclient import TestClient
     from app.main import app
 
-    routes = {route.path for route in app.routes}
-    assert "/v1/extract" in routes
-    assert "/v2/extract-layout" in routes
+    url = "https://docs.tenders-sa.org/docs/t1/legacy.pdf"
+
+    async def fake_fetch(_url: str) -> bytes:
+        return _pdf_bytes(text="Legacy endpoint content")
+
+    monkeypatch.setattr("app.main._fetch_document_from_url", fake_fetch)
+    with TestClient(app) as client:
+        response = client.post("/v1/extract", json={"url": url})
+
+    assert response.status_code == 200
+    assert "confidence" in response.json()
+
+
+def test_governed_analysis_layout_route_is_registered(monkeypatch):
+    client, docs = _make_client(monkeypatch)
+    url = "https://docs.tenders-sa.org/docs/t1/layout.pdf"
+    docs[url] = _pdf_bytes(text="Governed layout endpoint content")
+
+    response = client.post(
+        "/v1/analysis-layout",
+        json={"documentId": "doc-1", "url": url},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["documentId"] == "doc-1"

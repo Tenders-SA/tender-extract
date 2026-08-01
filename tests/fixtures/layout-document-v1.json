@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "documentId": "contract-fixture-document",
+  "contentSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "extractionProfile": "v1-pymupdf-layout",
+  "plainText": "Contract fixture",
+  "warnings": [],
+  "budget": {
+    "configuredMaxPages": 200,
+    "configuredMaxCharacters": 500000,
+    "configuredTimeoutMs": 90000,
+    "totalPages": 1,
+    "processedPages": 1,
+    "unknownPageCount": 0,
+    "includedPageCount": 1,
+    "excludedPageCount": 0,
+    "excludedPageNumbers": [],
+    "exclusionReasons": [],
+    "includedCharacterCount": 16,
+    "totalMembers": 1,
+    "processedMembers": 1,
+    "excludedMembers": 0,
+    "inputWasTruncated": false
+  },
+  "members": [
+    {
+      "memberFileName": "fixture.pdf",
+      "mimeType": "application/pdf",
+      "contentSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status": "extracted",
+      "pages": [1],
+      "knownPageCount": 1,
+      "blockCount": 1,
+      "warnings": []
+    }
+  ],
+  "pages": [
+    {
+      "page": 1,
+      "text": "Contract fixture",
+      "markdown": "Contract fixture",
+      "contentSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "extractionMethod": "digital",
+      "extractionConfidence": 0.95,
+      "isBlank": false,
+      "scanned": false,
+      "requiresOcr": false,
+      "imageCoverage": 0,
+      "warnings": [],
+      "blocks": [
+        {
+          "id": "p1-b0",
+          "kind": "paragraph",
+          "text": "Contract fixture",
+          "readingOrder": 0
+        }
+      ],
+      "tables": []
+    }
+  ],
+  "partial": false
+}
