@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.v2.extraction import _spans_from_rects, _tables_from_page, extract_page
 from app.v2.hashing import sha256_bytes
-from app.v2.schemas import V2ExtractRequest, V2ExtractResponse
+from app.v2.schemas import SCHEMA_VERSION, V2ExtractRequest, V2ExtractResponse
 from app.v2.service import run_extraction
 from app.v2.service import ExtractionTimeoutError
 
@@ -537,3 +537,79 @@ def test_route_maps_unexpected_failure_to_sanitized_500(monkeypatch):
     body = response.json()
     assert body["detail"]["code"] == "internal_error"
     assert "secret" not in json.dumps(body)
+
+
+# =========================================================================
+# Spec: layout-extraction-contract §5 — no `null` on the wire
+#
+# Pydantic serializes an unset ``Optional[...]`` as JSON ``null``, but the
+# TypeScript consumer validates with zod, whose ``.optional()`` accepts
+# ``undefined`` and rejects ``null``. Single-file documents set
+# ``source_member_name`` and ``archive_file_name`` to None, so the consumer's
+# parse failed for plain PDFs while ZIP archives parsed cleanly.
+# ``response_model_exclude_none=True`` omits those keys instead.
+# =========================================================================
+
+
+def _iter_null_paths(node, path=""):
+    """Yield the dotted path of every JSON null in a decoded response body."""
+    if node is None:
+        yield path or "<root>"
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from _iter_null_paths(value, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _iter_null_paths(value, f"{path}[{index}]")
+
+
+def test_single_file_response_contains_no_nulls(monkeypatch):
+    """A plain PDF is the case that broke the consumer: it has no archive."""
+    client = _route_client(monkeypatch, _pdf_bytes(["Tender notice", "Scope of work"]))
+    response = client.post(
+        "/v1/analysis-layout",
+        json={"documentId": "single", "url": "https://docs.tenders-sa.org/single.pdf"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+
+    assert list(_iter_null_paths(body)) == []
+
+    # The keys are omitted, not null — this is exactly what zod `.optional()` wants.
+    assert "sourceMemberName" not in body["pages"][0]
+    assert "archiveFileName" not in body["members"][0]
+
+
+def test_archive_response_still_carries_member_provenance(monkeypatch):
+    """The ZIP path already worked; exclude_none must not strip real values."""
+    archive = _zip_bytes([("specification.pdf", _pdf_bytes(["Archive member text"]))])
+    client = _route_client(monkeypatch, archive)
+    response = client.post(
+        "/v1/analysis-layout",
+        json={
+            "documentId": "archive",
+            "url": "https://docs.tenders-sa.org/pack.zip",
+            "fileName": "pack.zip",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+
+    assert list(_iter_null_paths(body)) == []
+    assert body["pages"][0]["sourceMemberName"] == "specification.pdf"
+    assert body["members"][0]["archiveFileName"] == "pack.zip"
+
+
+def test_v2_alias_matches_v1_response_shape(monkeypatch):
+    """`/v2/extract-layout` is an alias — same handler, same key set."""
+    document = _pdf_bytes(["Alias fixture text"])
+    payload = {"documentId": "alias", "url": "https://docs.tenders-sa.org/alias.pdf"}
+
+    v1 = _route_client(monkeypatch, document).post("/v1/analysis-layout", json=payload)
+    v2 = _route_client(monkeypatch, document).post("/v2/extract-layout", json=payload)
+
+    assert v1.status_code == v2.status_code == 200
+    assert v1.json() == v2.json()
+    assert v2.json()["schemaVersion"] == SCHEMA_VERSION

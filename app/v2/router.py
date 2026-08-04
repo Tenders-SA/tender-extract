@@ -87,16 +87,30 @@ async def _run_bounded_extraction(
         raise ExtractionTimeoutError("Application extraction timeout exceeded") from exc
 
 
+# Spec: layout-extraction-contract §5 — `response_model_exclude_none=True`.
+#
+# Pydantic serializes an unset `Optional[...]` as JSON `null`, but the TypeScript
+# consumer validates with zod, whose `.optional()` accepts `undefined` and
+# rejects `null`. Every single-file (non-archive) document sets
+# `source_member_name` and `archive_file_name` to None, so the consumer's parse
+# failed for plain PDFs while ZIP archives — where both carry real strings —
+# parsed cleanly.
+#
+# Omitting the key instead of emitting null is what "optional" already means to
+# the consumer, so this can only turn a parse failure into a success. Applied to
+# both routes because they are one handler.
 @router.post(
     "/v2/extract-layout",
     response_model=V2ExtractResponse,
     response_model_by_alias=True,
+    response_model_exclude_none=True,
     include_in_schema=False,
 )
 @router.post(
     "/v1/analysis-layout",
     response_model=V2ExtractResponse,
     response_model_by_alias=True,
+    response_model_exclude_none=True,
     responses={
         400: {"description": "Invalid request"},
         415: {"description": "Unsupported media type"},
