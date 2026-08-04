@@ -28,9 +28,18 @@ gunicorn app.main:app -c gunicorn.conf.py  # local dev
 
 ## API
 - `POST /v1/extract` — Receives `{ url: string }`, returns extracted text and structured fields (all formats)
+- `POST /v1/analysis-layout` — Governed page-aware layout contract (`app/v2/`)
+- `POST /v2/extract-layout` — **Alias of `/v1/analysis-layout`**, same handler and response. There is no behavioural "v2"; it returns `schemaVersion: 1`.
 - `GET /health` — Liveness probe
 - `GET /ready` — Readiness probe
 - `GET /startup` — Startup probe
+
+> **Layout contract**: the wire shape for both layout routes is specified in
+> [`docs/specs/layout-extraction-contract.md`](docs/specs/layout-extraction-contract.md) —
+> **read it before changing anything under `app/v2/`**. The response is
+> **camelCase**, `schemaVersion` is `1`, and the timeout ceiling is `110000` ms
+> (Gunicorn 120 s minus a 10 s margin). That document also records the known
+> `null`-vs-`undefined` defect that breaks single-file PDFs for the consumer.
 
 ## Architecture Notes
 - **No AI/LLM** — deterministic extraction only. Returns `full_text` and `raw_text_preview` for the main app to do AI enrichment
